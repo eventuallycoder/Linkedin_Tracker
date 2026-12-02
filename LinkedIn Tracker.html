@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>LinkedIn Tracker</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+/* ===== THEME: colors live here (light + dark). Change --accent to restyle. ===== */
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
+--bg:#f4f6f8;--card:#fff;--text:#1d2226;--muted:#66707a;--line:#dde1e6;--accent:#0a66c2;--ok:#1a7f4b;--warn:#a85d00;color-scheme:light}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#14181c;--card:#1d2328;--text:#e8ebee;--muted:#9aa5b0;--line:#313a42;--accent:#6cb2f5;--ok:#5ccf93;--warn:#f0b050;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#14181c;--card:#1d2328;--text:#e8ebee;--muted:#9aa5b0;--line:#313a42;--accent:#6cb2f5;--ok:#5ccf93;--warn:#f0b050;color-scheme:dark}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:860px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0 0 12px}h2{font-size:16px;margin:18px 0 8px}
+nav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+button,select,input,textarea{font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+button{cursor:pointer}button.on,button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}
+button.link{border:0;background:none;color:var(--accent);padding:2px 6px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.stat b{display:block;font-size:24px}.muted{color:var(--muted);font-size:13px}
+.badge{display:inline-block;font-size:12px;border-radius:99px;padding:1px 8px;border:1px solid var(--ok);color:var(--ok);margin-left:6px}
+.badge.maybe{border-color:var(--warn);color:var(--warn)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+textarea{width:100%;box-sizing:border-box;min-height:48px}
+.person{border-top:1px solid var(--line);padding:6px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.person>span{flex:1;min-width:160px}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<main>
+<h1>LinkedIn Tracker</h1>
+<nav id="tabs"></nav>
+<div id="view"></div>
+</main>
+<script>
+/* =====================================================================
+   LINKEDIN TRACKER: how this file is organized
+   1. CONFIG        : settings you are most likely to change (EDIT HERE)
+   2. STORAGE       : save/load your data in this browser (localStorage)
+   3. CSV IMPORT    : reads LinkedIn's exported CSV files, no duplicates
+   4. COMPANY MATCH : links connections to applications by company name
+   5. UI            : tabs (Dashboard, Applications, Connections, Import)
+   6. EVENTS        : clicks and edits are handled in one place
+   Data shape:
+     connection  = {id, name, url, company, position, connectedOn}
+     application = {id, company, title, appliedOn, jobUrl, status,
+                    followUp, notes, outreach:{connectionId: status}}
+     links[appId][connId] = "confirmed" | "rejected" | "manual"
+   ===================================================================== */
+
+/* ===== 1. CONFIG (EDIT HERE) ===== */
+const CONFIG = {
+  // Application statuses shown in dropdowns. Add/rename freely.
+  APP_STATUSES: ["Applied", "Interviewing", "Offer", "Rejected", "Withdrawn"],
+  // Outreach statuses per connection. The FIRST one is the default.
+  OUTREACH_STATUSES: ["Not contacted", "Messaged", "Referral requested", "Referred"],
+  // Words ignored when comparing company names ("Google LLC" == "Google").
+  COMPANY_SUFFIXES: ["inc","incorporated","llc","ltd","limited","corp","corporation","co","company","gmbh","plc","lp","llp","sa","ag","the"],
+  // Fuzzy match strictness, 0 to 1. Higher = fewer "possible" matches.
+  MATCH_STRICTNESS: 0.85,
+  // Max connection rows drawn at once (keeps big lists fast; use search).
+  MAX_ROWS: 200,
+  // Where data is saved in the browser. Changing it starts a fresh dataset.
+  STORAGE_KEY: "linkedin_tracker_v1"
+};
+
+/* ===== 2. STORAGE ===== */
+let state = { connections: [], applications: [], links: {} };
+let ui = { tab: "dash", q: "", status: "All", msg: "" };
+let M = null; // match cache, rebuilt whenever data changes (see computeMatches)
+
+/** Load saved data. Wrapped in try/catch because storage can be unavailable. */
+function load() {
+  try {
+    const raw = localStorage.getItem(CONFIG.STORAGE_KEY);
+    if (raw) state = Object.assign(state, JSON.parse(raw));
+  } catch (e) { /* storage empty or blocked: start fresh */ }
+}
+/** Save data and invalidate the match cache. Call after ANY change to state. */
+function save() {
+  M = null;
+  try { localStorage.setItem(CONFIG.STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+}
+
+/* ===== small helpers ===== */
+/** Escape text before putting it into HTML (prevents broken markup). */
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+/** Build a stable id from parts, used to detect duplicates on re-import. */
+const mkId = (...p) => p.map(x => String(x || "").trim().toLowerCase()).join("|");
+/** Show a date nicely; if it cannot be parsed, show it as-is. */
+function fmtDate(s) { const d = new Date(s); return s && !isNaN(d) ? d.toLocaleDateString() : (s || ""); }
+/** Build <option> tags from a list, selecting `sel`. */
+const opts = (list, sel) => list.map(o => `<option${o === sel ? " selected" : ""}>${esc(o)}</option>`).join("");
+
+/* ===== 3. CSV IMPORT ===== */
+/** Parse CSV text into rows of cells. Handles quotes, commas and newlines inside quotes. */
+function parseCSV(t) {
+  const rows = []; let row = [], f = "", q = false;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (q) { if (c === '"') { if (t[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"') q = true;
+    else if (c === ",") { row.push(f); f = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && t[i + 1] === "\n") i++; row.push(f); rows.push(row); row = []; f = ""; }
+    else f += c;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+/**
+ * Turn CSV rows into objects keyed by lowercase header name.
+ * LinkedIn adds "Notes" lines above the real header, so we hunt for the
+ * row containing `mustHave` (e.g. "first name") and treat it as the header.
+ */
+function toObjects(rows, mustHave) {
+  const h = rows.findIndex(r => r.some(c => c.trim().toLowerCase() === mustHave));
+  if (h < 0) return null;
+  const keys = rows[h].map(c => c.trim().toLowerCase());
+  return rows.slice(h + 1).filter(r => r.some(c => c.trim())).map(r => Object.fromEntries(keys.map((k, i) => [k, (r[i] || "").trim()])));
+}
+/** Import Connections.csv. Existing connections are kept (no duplicates). */
+function importConnections(text) {
+  const objs = toObjects(parseCSV(text), "first name");
+  if (!objs) return "That does not look like LinkedIn’s Connections.csv (no “First Name” column).";
+  const have = new Set(state.connections.map(c => c.id)); let added = 0;
+  objs.forEach(o => {
+    const c = { id: mkId(o["first name"], o["last name"], o["company"], o["connected on"]),
+      name: (o["first name"] + " " + o["last name"]).trim(), url: o["url"], company: o["company"],
+      position: o["position"], connectedOn: o["connected on"] };
+    if (!have.has(c.id)) { state.connections.push(c); have.add(c.id); added++; }
+  });
+  save(); return `Connections: ${added} new, ${objs.length - added} already imported.`;
+}
+/** Import the job applications CSV. Your status/notes on existing rows are kept. */
+function importApplications(text) {
+  const objs = toObjects(parseCSV(text), "company name");
+  if (!objs) return "That does not look like LinkedIn’s job applications file (no “Company Name” column).";
+  const have = new Set(state.applications.map(a => a.id)); let added = 0;
+  objs.forEach(o => {
+    const a = newApp(o["company name"], o["job title"], o["application date"], o["job url"]);
+    if (!have.has(a.id)) { state.applications.push(a); have.add(a.id); added++; }
+  });
+  save(); return `Applications: ${added} new, ${objs.length - added} already imported.`;
+}
+/** Create an application object. ADD NEW FIELDS HERE (then show them in appCard). */
+function newApp(company, title, appliedOn, jobUrl) {
+  return { id: mkId(company, title, appliedOn), company, title, appliedOn, jobUrl: jobUrl || "",
+    status: CONFIG.APP_STATUSES[0], followUp: "", notes: "", outreach: {} };
+}
+
+/* ===== 4. COMPANY MATCHING ===== */
+/** Normalize a company name: lowercase, strip punctuation and suffixes like Inc/LLC. */
+function normCompany(s) {
+  return String(s || "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9 ]/g, " ")
+    .split(/\s+/).filter(w => w && !CONFIG.COMPANY_SUFFIXES.includes(w)).join(" ");
+}
+/** Similarity 0..1 between two normalized names (Levenshtein distance, plus a prefix rule). */
+function similarity(a, b) {
+  if (a === b) return 1;
+  if (!a || !b) return 0;
+  const [s, l] = a.length < b.length ? [a, b] : [b, a];
+  if (s.length >= 4 && l.startsWith(s + " ")) return 0.9; // "google" vs "google cloud"
+  let prev = Array.from({ length: s.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= l.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= s.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (l[i - 1] === s[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return 1 - prev[s.length] / l.length;
+}
+/**
+ * Build the connection<->application matches (cached until data changes).
+ * Result: M.byApp[appId] = [{c, kind}], M.byConn[connId] = [app, ...]
+ * kind: "exact" (names match), "confirmed" (you accepted a fuzzy match),
+ *       "manual" (you linked by hand), "possible" (fuzzy, awaiting your OK).
+ * "rejected" links are skipped entirely.
+ */
+function computeMatches() {
+  if (M) return M;
+  M = { byApp: {}, byConn: {} };
+  const norm = state.connections.map(c => normCompany(c.company));
+  state.applications.forEach(a => {
+    const na = normCompany(a.company), list = M.byApp[a.id] = [];
+    state.connections.forEach((c, i) => {
+      const st = (state.links[a.id] || {})[c.id];
+      if (st === "rejected") return;
+      let kind = null;
+      if (st === "manual") kind = "manual";
+      else if (na && norm[i] === na) kind = "exact";
+      else if (na && norm[i] && norm[i][0] === na[0] && similarity(na, norm[i]) >= CONFIG.MATCH_STRICTNESS) kind = st === "confirmed" ? "confirmed" : "possible";
+      if (kind) { list.push({ c, kind }); (M.byConn[c.id] = M.byConn[c.id] || []).push({ a, kind }); }
+    });
+  });
+  return M;
+}
+/** Matches that count as real (everything except "possible"). */
+const solid = list => (list || []).filter(m => m.kind !== "possible");
+/** True if no outreach has been done yet for these matches. */
+const untouched = (a, ms) => ms.every(m => (a.outreach[m.c.id] || CONFIG.OUTREACH_STATUSES[0]) === CONFIG.OUTREACH_STATUSES[0]);
+
+/* ===== 5. UI ===== */
+const TABS = [["dash", "Dashboard"], ["apps", "Applications"], ["conns", "Connections"], ["import", "Import"]];
+/** Redraw tab buttons and the current view. */
+function render() {
+  document.getElementById("tabs").innerHTML = TABS.map(([k, l]) => `<button data-act="tab" data-k="${k}" class="${ui.tab === k ? "on" : ""}">${l}</button>`).join("");
+  const v = document.getElementById("view");
+  if (ui.tab === "dash") v.innerHTML = dashHTML();
+  else if (ui.tab === "import") v.innerHTML = importHTML();
+  else {
+    // Search box stays put; only #list is redrawn while typing (keeps focus)
+    v.innerHTML = `<div class="row"><input id="q" placeholder="Search…" value="${esc(ui.q)}">` +
+      (ui.tab === "apps" ? `<select id="sf">${opts(["All", ...CONFIG.APP_STATUSES], ui.status)}</select>
+        <button data-act="toggleAdd">+ Add application</button>` : "") + `</div>
+      <div id="addbox"></div><div id="list"></div>`;
+    renderList();
+  }
+}
+/** Redraw just the list area of Applications / Connections. */
+function renderList() {
+  const q = ui.q.toLowerCase(), m = computeMatches();
+  let html = "";
+  if (ui.tab === "apps") {
+    const items = state.applications.filter(a => (ui.status === "All" || a.status === ui.status) && (a.company + " " + a.title).toLowerCase().includes(q));
+    items.sort((a, b) => (Date.parse(b.appliedOn) || 0) - (Date.parse(a.appliedOn) || 0));
+    html = items.slice(0, CONFIG.MAX_ROWS).map(appCard).join("") || `<p class="muted">No applications yet. Import or add one.</p>`;
+  } else {
+    const items = state.connections.filter(c => (c.name + " " + c.company + " " + c.position).toLowerCase().includes(q));
+    html = `<p class="muted">${items.length} connections${items.length > CONFIG.MAX_ROWS ? ` (showing first ${CONFIG.MAX_ROWS}, use search)` : ""}</p>` +
+      items.slice(0, CONFIG.MAX_ROWS).map(c => {
+        const hits = m.byConn[c.id] || [];
+        const badge = hits.map(h => `<span class="badge ${h.kind === "possible" ? "maybe" : ""}">${h.kind === "possible" ? "Maybe applied: " : "You applied: "}${esc(h.a.company)}</span>`).join("");
+        return `<div class="card"><b>${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.name)}</a>` : esc(c.name)}</b>${badge}
+          <div class="muted">${esc(c.position)} at ${esc(c.company)} · connected ${esc(fmtDate(c.connectedOn))}</div></div>`;
+      }).join("");
+  }
+  document.getElementById("list").innerHTML = html;
+}
+/** One application card, including its "People you know here" list. */
+function appCard(a) {
+  const ms = computeMatches().byApp[a.id] || [];
+  const people = ms.map(({ c, kind }) => `<div class="person"><span><b>${esc(c.name)}</b>
+      ${kind === "possible" ? `<span class="badge maybe">possible match</span>` : kind === "manual" ? `<span class="badge">linked by you</span>` : ""}
+      <div class="muted">${esc(c.position)} at ${esc(c.company)} · connected ${esc(fmtDate(c.connectedOn))}</div></span>
+      ${kind === "possible"
+        ? `<button data-act="confirm" data-a="${esc(a.id)}" data-c="${esc(c.id)}">Same company</button><button data-act="reject" data-a="${esc(a.id)}" data-c="${esc(c.id)}">Not a match</button>`
+        : `<select data-f="outreach" data-a="${esc(a.id)}" data-c="${esc(c.id)}">${opts(CONFIG.OUTREACH_STATUSES, a.outreach[c.id] || CONFIG.OUTREACH_STATUSES[0])}</select>
+           <button class="link" data-act="reject" data-a="${esc(a.id)}" data-c="${esc(c.id)}">Unlink</button>`}</div>`).join("");
+  return `<div class="card"><div class="row" style="margin:0"><b style="flex:1">${esc(a.company)}</b>
+      <select data-f="status" data-a="${esc(a.id)}">${opts(CONFIG.APP_STATUSES, a.status)}</select></div>
+    <div class="muted">${a.jobUrl ? `<a href="${esc(a.jobUrl)}" target="_blank" rel="noopener">${esc(a.title)}</a>` : esc(a.title)} · applied ${esc(fmtDate(a.appliedOn))}</div>
+    <div class="row"><label class="muted">Follow up <input type="date" data-f="followUp" data-a="${esc(a.id)}" value="${esc(a.followUp)}"></label></div>
+    <div class="row"><textarea data-f="notes" data-a="${esc(a.id)}" placeholder="Notes">${esc(a.notes)}</textarea></div>
+    <h2>People you know here (${solid(ms).length})</h2>${people || `<div class="muted">No connections found at this company.</div>`}
+    <div class="row"><input data-link="${esc(a.id)}" placeholder="Link a connection by name"><button data-act="manual" data-a="${esc(a.id)}">Link</button>
+      <button class="link" data-act="delapp" data-a="${esc(a.id)}" style="margin-left:auto">Delete application</button></div></div>`;
+}
+/** Dashboard: totals, status counts, and "who to contact first". */
+function dashHTML() {
+  const m = computeMatches(), apps = state.applications;
+  const withConn = apps.filter(a => solid(m.byApp[a.id]).length);
+  const todo = withConn.filter(a => ["Applied", "Interviewing"].includes(a.status) && untouched(a, solid(m.byApp[a.id])));
+  const maybe = apps.filter(a => !solid(m.byApp[a.id]).length && (m.byApp[a.id] || []).length).length;
+  const counts = CONFIG.APP_STATUSES.map(s => `<div class="card stat"><b>${apps.filter(a => a.status === s).length}</b>${esc(s)}</div>`).join("");
+  return `<div class="stats"><div class="card stat"><b>${state.connections.length}</b>Connections</div>
+    <div class="card stat"><b>${apps.length}</b>Applications</div>
+    <div class="card stat"><b>${withConn.length}</b>Have a connection there</div></div>
+    <p>${apps.length ? `${withConn.length} of your ${apps.length} applications have a connection at the company.` : "Import your LinkedIn data to get started."}
+    ${maybe ? `<span class="muted"> ${maybe} more have possible matches to review.</span>` : ""}</p>
+    <h2>By status</h2><div class="stats">${counts}</div>
+    <h2>Reach out first (connection, no outreach yet)</h2>
+    ${todo.map(a => `<div class="card"><b>${esc(a.company)}</b> · ${esc(a.title)}
+      <div class="muted">${solid(m.byApp[a.id]).map(x => esc(x.c.name)).join(", ")}</div>
+      <button class="link" data-act="goto" data-q="${esc(a.company)}">Open</button></div>`).join("") || `<p class="muted">Nothing waiting. Nice.</p>`}`;
+}
+/** Import tab: file pickers and a reset button. */
+function importHTML() {
+  return `<div class="card"><h2 style="margin-top:0">Import your LinkedIn export</h2>
+    <p class="muted">LinkedIn → Settings → Data privacy → Get a copy of your data. Pick Connections and Job applications. Re-import any time; duplicates are skipped and your notes are kept.</p>
+    <p>Connections.csv<br><input type="file" accept=".csv" data-imp="conn"></p>
+    <p>Job applications CSV<br><input type="file" accept=".csv" data-imp="app"></p>
+    <p><b>${esc(ui.msg)}</b></p></div>
+    <div class="card"><p class="muted">Data is stored only in this browser. Clearing site data deletes it.</p>
+    <button data-act="clear">Delete all data</button></div>`;
+}
+
+/* ===== 6. EVENTS ===== */
+const byId = id => state.applications.find(a => a.id === id);
+const view = document.getElementById("view");
+
+/** All button clicks, routed by their data-act attribute. */
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-act]"); if (!b) return;
+  const d = b.dataset, a = byId(d.a), act = d.act;
+  if (act === "tab") { ui.tab = d.k; ui.q = ""; ui.status = "All"; }
+  else if (act === "goto") { ui.tab = "apps"; ui.q = d.q; ui.status = "All"; }
+  else if (act === "toggleAdd") {
+    const box = document.getElementById("addbox");
+    box.innerHTML = box.innerHTML ? "" : `<div class="card row"><input id="nc" placeholder="Company"><input id="nt" placeholder="Job title">
+      <input id="nd" type="date"><button class="primary" data-act="addapp">Save</button></div>`;
+    return;
+  }
+  else if (act === "addapp") {
+    const c = document.getElementById("nc").value.trim(); if (!c) return;
+    state.applications.push(newApp(c, document.getElementById("nt").value.trim(), document.getElementById("nd").value || new Date().toISOString().slice(0, 10), ""));
+    save();
+  }
+  else if (act === "confirm" || act === "reject") { (state.links[d.a] = state.links[d.a] || {})[d.c] = act === "confirm" ? "confirmed" : "rejected"; save(); }
+  else if (act === "manual") {
+    const q = view.querySelector(`[data-link="${CSS.escape(d.a)}"]`).value.trim().toLowerCase();
+    const c = q && state.connections.find(x => x.name.toLowerCase().includes(q));
+    if (!c) { alert("No connection found with that name."); return; }
+    (state.links[d.a] = state.links[d.a] || {})[c.id] = "manual"; save();
+  }
+  else if (act === "delapp") { if (!confirm("Delete this application?")) return; state.applications = state.applications.filter(x => x !== a); delete state.links[d.a]; save(); }
+  else if (act === "clear") { if (!confirm("Delete ALL data?")) return; state = { connections: [], applications: [], links: {} }; save(); }
+  render();
+});
+
+/** Edits to dropdowns, dates, notes and the search/filter controls. No full redraw (keeps typing smooth). */
+document.addEventListener("input", e => {
+  const t = e.target;
+  if (t.id === "q") { ui.q = t.value; renderList(); }
+  else if (t.dataset.f === "notes") { byId(t.dataset.a).notes = t.value; save(); }
+});
+document.addEventListener("change", e => {
+  const t = e.target, f = t.dataset.f;
+  if (t.id === "sf") { ui.status = t.value; renderList(); }
+  else if (f === "outreach") { byId(t.dataset.a).outreach[t.dataset.c] = t.value; save(); }
+  else if (f === "status" || f === "followUp") { byId(t.dataset.a)[f] = t.value; save(); }
+  else if (t.dataset.imp && t.files[0]) {
+    // Read the chosen CSV file as text, then import it.
+    t.files[0].text().then(txt => { ui.msg = t.dataset.imp === "conn" ? importConnections(txt) : importApplications(txt); render(); });
+  }
+});
+
+load();
+render();
+</script>
+</body>
+</html>
